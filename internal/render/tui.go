@@ -9,10 +9,10 @@ import (
 	"fmt"
 	"strings"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
 	"github.com/SuperMarioYL/leakmap/internal/leak"
 	"github.com/SuperMarioYL/leakmap/internal/worktree"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 )
 
 // Palette — leak-map: dev-tooling family (blue + slate) per the house style,
@@ -24,7 +24,7 @@ var (
 			Padding(0, 1)
 	edgeStyle = lipgloss.NewStyle().
 			Foreground(lipgloss.Color("#F43F5E"))
-	sevStyle = lipgloss.NewStyle().Bold(true)
+	sevStyle    = lipgloss.NewStyle().Bold(true)
 	headerStyle = lipgloss.NewStyle().
 			Bold(true).
 			Foreground(lipgloss.Color("#38BDF8"))

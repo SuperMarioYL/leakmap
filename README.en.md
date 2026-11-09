@@ -116,7 +116,7 @@ Choose the input and output route that matches your workflow. The local example 
 ## Limits and next steps
 
 - A content match is not proof of which process copied it, which agent caused it or whether it was committed. PID attribution is best-effort and can be unknown.
-- The index and recursive watch are established at startup; newly created subdirectories and later secret changes may not be covered. This is detection, not an isolation or blocking boundary.
+- The fingerprint index is established at startup; later changes to secret files are not re-fingerprinted. Subdirectories created while watching are covered as they appear (since v0.3.0). This is detection, not an isolation or blocking boundary.
 - The demo exercises scanning and matching only. It uses a fake token; no actual user secret, live watcher, network-egress or environment-read interception is tested.
 
 Network/environment interception, model-written summaries, wider filesystem coverage and hosted retention are future directions. No team service is delivered by this repository.

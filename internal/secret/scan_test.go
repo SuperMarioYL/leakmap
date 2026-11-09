@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestHashAndMask(t *testing.T) {
@@ -96,6 +97,72 @@ func TestScanWorktreeEnv(t *testing.T) {
 	// Quoted value must be unquoted.
 	if byField["QUOTED"].Value != "quoted-value-abcdefgh" {
 		t.Errorf("quoted value not unquoted: %q", byField["QUOTED"].Value)
+	}
+}
+
+// TestParseEnvInlineComment: an inline comment is not part of the value. The
+// fingerprint must hold the real token, otherwise cross-worktree matching can
+// never see it.
+func TestParseEnvInlineComment(t *testing.T) {
+	dir := t.TempDir()
+	env := "DB_TOKEN=super-secret-token-1234567890 # rotate 2026-11\n" +
+		`QUOTED="quoted-value-abcdefgh" # trailing note` + "\n" +
+		`HASHED=p@ss#word-abcdefgh` + "\n"
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(env), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prints, err := ScanWorktree("wt-a", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byField := map[string]Fingerprint{}
+	for _, p := range prints {
+		byField[p.Field] = p
+	}
+	if got := byField["DB_TOKEN"].Value; got != "super-secret-token-1234567890" {
+		t.Errorf("unquoted inline comment not stripped: %q", got)
+	}
+	if got := byField["QUOTED"].Value; got != "quoted-value-abcdefgh" {
+		t.Errorf("quoted value with trailing comment wrong: %q", got)
+	}
+	// A '#' with no preceding whitespace stays part of the value.
+	if got := byField["HASHED"].Value; got != "p@ss#word-abcdefgh" {
+		t.Errorf("embedded '#' must stay in the value: %q", got)
+	}
+}
+
+// TestParseEnvExportPrefix: shell-style `export KEY=VALUE` lines must yield
+// the bare field name, not "export KEY".
+func TestParseEnvExportPrefix(t *testing.T) {
+	dir := t.TempDir()
+	env := "export DB_TOKEN=super-secret-token-1234567890\n" +
+		"export\tAPI_KEY=key-bbbbbbbbbbbbbb\n"
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(env), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prints, err := ScanWorktree("wt-a", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fields := map[string]bool{}
+	for _, p := range prints {
+		fields[p.Field] = true
+	}
+	if !fields["DB_TOKEN"] || !fields["API_KEY"] {
+		t.Fatalf("export prefix not stripped: %+v", prints)
+	}
+}
+
+// TestMaskMultibyte: masking a non-ASCII value must not split a rune.
+func TestMaskMultibyte(t *testing.T) {
+	for _, v := range []string{"密钥值密钥值密钥值", "密码ab", "abcd密钥值密钥值"} {
+		m := Mask(v)
+		if !utf8.ValidString(m) {
+			t.Errorf("Mask(%q) = %q is not valid UTF-8", v, m)
+		}
+		if m == v {
+			t.Errorf("Mask(%q) did not mask", v)
+		}
 	}
 }
 

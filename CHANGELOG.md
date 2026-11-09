@@ -4,6 +4,35 @@ All notable changes to LeakMap are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match the
 repo-root VERSION file and the `v<version>` release tags.
 
+## [0.4.0] — 2026-11-10
+
+Correctness release: make `.env` fingerprints hold the real secret, keep masked
+output well-formed for non-ASCII values, align the docs with shipped watch
+behaviour, and normalise formatting; no new scope.
+
+### Fixed
+
+- `.env` values kept their inline comment and the shell `export` keyword, so the
+  fingerprint was not the secret: for `DB_TOKEN=super-secret-token-1234567890 # rotate`
+  the stored value was `super-secret-token-1234567890 # rotate` and a real leak of
+  the token produced zero events. Values now end at a whitespace-preceded `#`
+  (a quoted value ends at its closing quote, so `#` inside quotes is preserved),
+  and `export KEY=VALUE` lines fingerprint field `KEY` instead of `export KEY`.
+- `secret.Mask` sliced by byte index, so masking a multibyte value split a rune
+  and `leakmap scan` printed invalid UTF-8 (`密钥…<0xa5>值`). Masking now slices
+  on rune boundaries; ASCII output is unchanged.
+- The README limitation said newly created subdirectories may not be watched.
+  That has been false since v0.3.0 added them to the watch set, and the website
+  already said so; both READMEs now state the shipped behaviour.
+- Tracked Go sources were not `gofmt`-clean (9 files); the tree is normalised
+  with formatting-only changes.
+
+### Changed
+
+- Version surfaces bumped to 0.4.0 in lockstep (VERSION file, CLI `--version`,
+  CHANGELOG, `web/site.json`), and the drift guard now additionally asserts the
+  newest CHANGELOG heading and the site content version.
+
 ## [0.3.0] — 2026-10-12
 
 Repair release: fix the binary-distribution pipeline and close two watch/scan

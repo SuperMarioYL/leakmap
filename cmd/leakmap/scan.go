@@ -7,10 +7,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/spf13/cobra"
 	"github.com/SuperMarioYL/leakmap/internal/proc"
 	"github.com/SuperMarioYL/leakmap/internal/secret"
 	"github.com/SuperMarioYL/leakmap/internal/worktree"
+	"github.com/spf13/cobra"
 )
 
 func newScanCmd() *cobra.Command {

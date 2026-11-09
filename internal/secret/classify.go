@@ -13,9 +13,9 @@ import (
 
 // Classification verdicts. They map directly onto LeakEvent severities.
 const (
-	ClassSecret = "secret"
-	ClassConfig = "config"
-	ClassState  = "state"
+	ClassSecret  = "secret"
+	ClassConfig  = "config"
+	ClassState   = "state"
 	ClassUnknown = "unknown"
 )
 

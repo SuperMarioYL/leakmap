@@ -7,8 +7,8 @@ package proc
 import (
 	"strings"
 
-	"github.com/shirou/gopsutil/v3/process"
 	"github.com/SuperMarioYL/leakmap/internal/worktree"
+	"github.com/shirou/gopsutil/v3/process"
 )
 
 // Mapping associates one worktree with the first process whose cwd is inside

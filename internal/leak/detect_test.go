@@ -23,6 +23,28 @@ func fp(wt, field, value string) secret.Fingerprint {
 	}
 }
 
+// TestMatchDotenvFingerprintInlineComment is the end-to-end guard for the
+// headline v0.4.0 fix: a real .env line with an inline comment must fingerprint
+// the token itself, so leaking that token into another worktree is detected.
+func TestMatchDotenvFingerprintInlineComment(t *testing.T) {
+	dir := t.TempDir()
+	env := "DB_TOKEN=super-secret-token-1234567890 # rotate 2026-11\n"
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(env), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prints, err := secret.ScanWorktree("wt-a", dir)
+	if err != nil || len(prints) != 1 {
+		t.Fatalf("scan prints=%d err=%v", len(prints), err)
+	}
+	got := Match("db.connect(\"super-secret-token-1234567890\")", "wt-b", "/r/wt-b/db.go", 0, secret.NewIndex(prints))
+	if len(got) != 1 || got[0].MatchKind != MatchExact {
+		t.Fatalf("inline-commented .env value must be matched on the token itself, got %d (%+v)", len(got), got)
+	}
+	if got[0].SecretField != "DB_TOKEN" {
+		t.Errorf("field %q want DB_TOKEN", got[0].SecretField)
+	}
+}
+
 func TestMatchExactCrossBoundary(t *testing.T) {
 	// wt-a holds DB_TOKEN; a write to wt-b that contains it must produce one
 	// exact leak event attributed to wt-a -> wt-b.

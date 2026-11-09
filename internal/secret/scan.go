@@ -50,15 +50,18 @@ func HashValue(value string) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
-// Mask returns the value masked for display, e.g. "sk-abcd1234…".
+// Mask returns the value masked for display, e.g. "sk-abcd1234…". It slices on
+// rune boundaries so a multibyte (e.g. CJK) value is masked without splitting a
+// rune into invalid UTF-8.
 func Mask(value string) string {
-	if len(value) <= 4 {
-		return strings.Repeat("*", len(value))
+	runes := []rune(value)
+	if len(runes) <= 4 {
+		return strings.Repeat("*", len(runes))
 	}
-	if len(value) <= 12 {
-		return value[:2] + strings.Repeat("*", len(value)-2)
+	if len(runes) <= 12 {
+		return string(runes[:2]) + strings.Repeat("*", len(runes)-2)
 	}
-	return value[:6] + "…" + value[len(value)-4:]
+	return string(runes[:6]) + "…" + string(runes[len(runes)-4:])
 }
 
 // scanFiles is the set of glob patterns describing secret-bearing files. Keys
@@ -174,12 +177,12 @@ func isEnvFile(name string) bool {
 		strings.HasPrefix(lower, ".env.")
 }
 
-// parseEnv parses KEY=VALUE lines, ignoring comments and blanks. Values may
-// be single- or double-quoted; surrounding quotes are stripped.
+// parseEnv parses KEY=VALUE lines, ignoring comments and blanks. A leading
+// shell `export` keyword is dropped, and values may be single- or double-quoted.
 func parseEnv(wtLabel, path, content string) []Fingerprint {
 	var prints []Fingerprint
 	for _, raw := range strings.Split(content, "\n") {
-		line := strings.TrimSpace(raw)
+		line := trimExport(strings.TrimSpace(raw))
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
@@ -188,8 +191,7 @@ func parseEnv(wtLabel, path, content string) []Fingerprint {
 			continue
 		}
 		key := strings.TrimSpace(line[:idx])
-		val := strings.TrimSpace(line[idx+1:])
-		val = unquote(val)
+		val := parseValue(line[idx+1:])
 		if val == "" {
 			continue
 		}
@@ -205,13 +207,39 @@ func parseEnv(wtLabel, path, content string) []Fingerprint {
 	return prints
 }
 
-func unquote(s string) string {
-	if len(s) >= 2 {
-		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
-			return s[1 : len(s)-1]
+// trimExport drops the optional shell `export` keyword some .env files use, so
+// "export DB_TOKEN=x" fingerprints field DB_TOKEN rather than "export DB_TOKEN".
+func trimExport(line string) string {
+	if !strings.HasPrefix(line, "export") {
+		return line
+	}
+	rest := line[len("export"):]
+	if rest == "" || (rest[0] != ' ' && rest[0] != '\t') {
+		return line
+	}
+	return strings.TrimSpace(rest)
+}
+
+// parseValue turns the raw text after "KEY=" into the value the secret actually
+// consists of. A quoted value ends at its closing quote (whatever follows is a
+// comment); an unquoted value ends at the first '#' preceded by whitespace, the
+// dotenv convention — a '#' with no leading space stays part of the value.
+func parseValue(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if len(raw) >= 2 && (raw[0] == '"' || raw[0] == '\'') {
+		if end := strings.IndexByte(raw[1:], raw[0]); end >= 0 {
+			rest := strings.TrimSpace(raw[end+2:])
+			if rest == "" || strings.HasPrefix(rest, "#") {
+				return raw[1 : end+1]
+			}
 		}
 	}
-	return s
+	for i := 1; i < len(raw); i++ {
+		if raw[i] == '#' && (raw[i-1] == ' ' || raw[i-1] == '\t') {
+			return strings.TrimSpace(raw[:i])
+		}
+	}
+	return raw
 }
 
 // Index groups fingerprints by worktree for fast cross-boundary lookup.

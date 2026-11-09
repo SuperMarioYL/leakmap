@@ -4,10 +4,10 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/spf13/cobra"
 	"github.com/SuperMarioYL/leakmap/internal/leak"
 	"github.com/SuperMarioYL/leakmap/internal/render"
 	"github.com/SuperMarioYL/leakmap/internal/worktree"
+	"github.com/spf13/cobra"
 )
 
 func newMapCmd() *cobra.Command {
