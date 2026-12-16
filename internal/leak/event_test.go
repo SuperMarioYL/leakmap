@@ -1,6 +1,7 @@
 package leak
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -212,5 +213,80 @@ func TestJSONLWriterWriteAfterCloseReturnsError(t *testing.T) {
 	}
 	if err := w.Write(Event{SourceWorktree: "wt-a"}); err == nil {
 		t.Fatal("Write after Close must return an error")
+	}
+}
+
+// partialWriteFile writes a prefix of each buffer before failing, simulating a
+// full filesystem or a short write in the middle of a record.
+type partialWriteFile struct {
+	*os.File
+	failAfter int
+	err       error
+}
+
+func (p *partialWriteFile) Write(b []byte) (int, error) {
+	if p.failAfter > len(b) {
+		p.failAfter = len(b)
+	}
+	n, err := p.File.Write(b[:p.failAfter])
+	if err == nil {
+		err = p.err
+	}
+	return n, err
+}
+
+func TestJSONLWriterRollsBackPartialWrite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "leakmap.jsonl")
+	w, err := NewJSONLWriter(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+
+	first := Event{
+		Timestamp:      time.Date(2026, 8, 6, 1, 0, 0, 0, time.UTC),
+		SourceWorktree: "wt-a",
+		SecretField:    "DB_TOKEN",
+		MatchKind:      MatchExact,
+		Severity:       SeveritySecret,
+	}
+	if err := w.Write(first); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "write error after partial bytes", err: errors.New("no space left on device")},
+		{name: "short write without error", err: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prev := w.f
+			w.f = &partialWriteFile{File: f, failAfter: 7, err: tc.err}
+
+			if werr := w.Write(Event{SourceWorktree: "wt-b", SecretField: "API_KEY"}); werr == nil {
+				t.Fatal("Write must fail when the record cannot be fully written")
+			}
+
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(after) != string(before) {
+				t.Fatalf("partial write was not rolled back to the previous record boundary:\nwant %q\ngot  %q", before, after)
+			}
+
+			w.f = prev
+			_ = f.Close()
+		})
 	}
 }

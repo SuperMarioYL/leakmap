@@ -17,6 +17,19 @@ import (
 	"github.com/spf13/cobra"
 )
 
+// jsonlSink is the audit-trail writer watch needs; tests substitute a failing
+// sink to exercise write/close error propagation.
+type jsonlSink interface {
+	Write(leak.Event) error
+	Close() error
+}
+
+// openJSONLSink opens the JSONL audit trail. Overridden in tests to inject
+// write/close failures deterministically.
+var openJSONLSink = func(path string) (jsonlSink, error) {
+	return leak.NewJSONLWriter(path)
+}
+
 func newWatchCmd() *cobra.Command {
 	var showTUI bool
 	cmd := &cobra.Command{
@@ -88,7 +101,7 @@ session's events; otherwise see "leakmap map" to render the accumulated leaks.`,
 				fmt.Fprintln(os.Stderr)
 			}
 
-			writer, err := leak.NewJSONLWriter(globalFlags.jsonl)
+			writer, err := openJSONLSink(globalFlags.jsonl)
 			if err != nil {
 				return err
 			}

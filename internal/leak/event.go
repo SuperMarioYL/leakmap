@@ -71,10 +71,20 @@ func (e Event) Summary() string {
 	)
 }
 
+// jsonlFile is the subset of *os.File that JSONLWriter needs. Tests substitute
+// a fault-injecting implementation to exercise partial-write rollback.
+type jsonlFile interface {
+	Write([]byte) (int, error)
+	Stat() (os.FileInfo, error)
+	Truncate(int64) error
+	Close() error
+	ReadAt([]byte, int64) (int, error)
+}
+
 // JSONLWriter appends LeakEvents as newline-delimited JSON to a file.
 type JSONLWriter struct {
 	mu   sync.Mutex
-	f    *os.File
+	f    jsonlFile
 	path string
 }
 

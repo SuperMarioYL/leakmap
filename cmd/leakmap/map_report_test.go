@@ -32,6 +32,13 @@ func TestMapAndReportWarnOnCorruptJSONL(t *testing.T) {
 	if err := mapCmd.RunE(mapCmd, nil); err != nil {
 		t.Fatalf("map failed on recoverable corruption: %v", err)
 	}
+	htmlBytes, err := os.ReadFile(htmlOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(htmlBytes), "DB_TOKEN") {
+		t.Fatalf("HTML output missing the valid event: %s", htmlBytes)
+	}
 	mdOut := filepath.Join(tmp, "REPORT.md")
 	reportCmd := newReportCmd()
 	if err := reportCmd.Flags().Set("markdown", mdOut); err != nil {
@@ -39,6 +46,13 @@ func TestMapAndReportWarnOnCorruptJSONL(t *testing.T) {
 	}
 	if err := reportCmd.RunE(reportCmd, nil); err != nil {
 		t.Fatalf("report failed on recoverable corruption: %v", err)
+	}
+	mdBytes, err := os.ReadFile(mdOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mdBytes), "DB_TOKEN") {
+		t.Fatalf("Markdown report missing the valid event: %s", mdBytes)
 	}
 	warning := stderr()
 	if !strings.Contains(warning, "line 2") || !strings.Contains(warning, "malformed JSONL record") {
