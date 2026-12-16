@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,11 +37,22 @@ raw secret values are never persisted — only their hashes and classifications.
 			mappings := proc.MapWorktrees(wts)
 
 			var allPrints []secret.Fingerprint
+			var scanErr error
 			for _, m := range mappings {
 				wt := m.Worktree
 				prints, err := secret.ScanWorktree(wt.Path, wt.Path)
-				if err != nil && globalFlags.verbose {
-					fmt.Fprintln(os.Stderr, "warn:", wt.Path, err)
+				if err != nil {
+					if scanErr == nil {
+						scanErr = err
+					}
+					var pathErrs secret.ScanErrors
+					if errors.As(err, &pathErrs) {
+						for _, pe := range pathErrs {
+							fmt.Fprintf(os.Stderr, "scan error: %s: %v\n", pe.Path, pe.Err)
+						}
+					} else {
+						fmt.Fprintf(os.Stderr, "scan error: %s: %v\n", wt.Path, err)
+					}
 				}
 				allPrints = append(allPrints, prints...)
 				if !jsonOut {
@@ -54,7 +66,7 @@ raw secret values are never persisted — only their hashes and classifications.
 			if !jsonOut {
 				fmt.Printf("\n%d worktree(s), %d fingerprint(s)\n", len(mappings), len(allPrints))
 			}
-			return nil
+			return scanErr
 		},
 	}
 	cmd.Flags().BoolVar(&jsonOut, "json", false, "emit the inventory as JSON")

@@ -82,9 +82,11 @@ var scanFiles = []string{
 	"*.credentials",
 }
 
-// isIgnoredDir reports whether a directory should be pruned during the walk.
-// We never fingerprint inside .git, node_modules, or heavy build dirs.
-func isIgnoredDir(name string) bool {
+// IsIgnoredDir reports whether a directory name should be pruned during the
+// walk. We never fingerprint inside .git, node_modules, or heavy build dirs.
+// It is exported so the watch path can share the same predicate instead of
+// keeping a second copy of the list.
+func IsIgnoredDir(name string) bool {
 	switch name {
 	case ".git", "node_modules", ".next", "dist", "build", "target", ".venv", "venv":
 		return true
@@ -92,18 +94,52 @@ func isIgnoredDir(name string) bool {
 	return false
 }
 
+// ScanError records one path that ScanWorktree could not read while walking a
+// worktree.
+type ScanError struct {
+	Path string
+	Err  error
+}
+
+func (e *ScanError) Error() string { return fmt.Sprintf("%s: %v", e.Path, e.Err) }
+
+// Unwrap returns the underlying filesystem error.
+func (e *ScanError) Unwrap() error { return e.Err }
+
+// ScanErrors collects the per-path failures of a partial worktree scan.
+// ScanWorktree returns the fingerprints it did find alongside a ScanErrors
+// value, so callers can surface every failed path and fail the command rather
+// than reporting a clean, empty inventory.
+type ScanErrors []*ScanError
+
+func (es ScanErrors) Error() string {
+	parts := make([]string, len(es))
+	for i, e := range es {
+		parts[i] = e.Error()
+	}
+	return fmt.Sprintf("%d path(s) could not be read: %s", len(es), strings.Join(parts, "; "))
+}
+
 // ScanWorktree walks wtRoot for secret-bearing files and returns one
 // fingerprint per discovered KEY=VALUE (for .env-style files) or one per file
 // (for key/credential blobs). Worktree labels each fingerprint with wtLabel
-// (the worktree path). Errors on individual files are skipped, not fatal.
+// (the worktree path).
+//
+// Read failures are collected: unreadable candidate files or directories are
+// returned as a ScanErrors value together with the fingerprints that could be
+// read, so callers can distinguish an empty worktree from a partial scan.
+// Ignored directory names apply only to descendants — a worktree whose own
+// root is named build/dist/target/venv is still scanned.
 func ScanWorktree(wtLabel, wtRoot string) ([]Fingerprint, error) {
 	var prints []Fingerprint
+	var scanErrs ScanErrors
 	err := filepath.Walk(wtRoot, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
-			return nil // skip unreadable entries
+			scanErrs = append(scanErrs, &ScanError{Path: path, Err: err})
+			return nil // record the failure, keep scanning the rest
 		}
 		if info.IsDir() {
-			if isIgnoredDir(info.Name()) {
+			if path != wtRoot && IsIgnoredDir(info.Name()) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -111,15 +147,19 @@ func ScanWorktree(wtLabel, wtRoot string) ([]Fingerprint, error) {
 		if !shouldScan(info.Name()) {
 			return nil
 		}
-		fps, err := fingerprintFile(wtLabel, path)
-		if err != nil {
-			return nil // skip unreadable files
+		fps, ferr := fingerprintFile(wtLabel, path)
+		if ferr != nil {
+			scanErrs = append(scanErrs, &ScanError{Path: path, Err: ferr})
+			return nil // record the failure, keep scanning the rest
 		}
 		prints = append(prints, fps...)
 		return nil
 	})
 	if err != nil {
-		return prints, err
+		scanErrs = append(scanErrs, &ScanError{Path: wtRoot, Err: err})
+	}
+	if len(scanErrs) > 0 {
+		return prints, scanErrs
 	}
 	return prints, nil
 }
@@ -224,8 +264,17 @@ func trimExport(line string) string {
 // consists of. A quoted value ends at its closing quote (whatever follows is a
 // comment); an unquoted value ends at the first '#' preceded by whitespace, the
 // dotenv convention — a '#' with no leading space stays part of the value.
+// A '#' that follows leading whitespace (`KEY= # comment`) starts a comment and
+// yields an empty value, whereas `KEY=#value` keeps `#value`.
 func parseValue(raw string) string {
-	raw = strings.TrimSpace(raw)
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if trimmed[0] == '#' && (raw[0] == ' ' || raw[0] == '\t') {
+		return ""
+	}
+	raw = trimmed
 	if len(raw) >= 2 && (raw[0] == '"' || raw[0] == '\'') {
 		if end := strings.IndexByte(raw[1:], raw[0]); end >= 0 {
 			rest := strings.TrimSpace(raw[end+2:])

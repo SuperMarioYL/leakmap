@@ -52,8 +52,11 @@ var rules = []rule{
 	compile(`(?i)(github|gh)`, `^(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}$`, ClassSecret),
 	// Slack tokens.
 	compile(`(?i)(slack)`, `^xox[abp]-[A-Za-z0-9-]+$`, ClassSecret),
-	// DB connection DSN → config (contains structure but the password inside
-	// is captured by the field-name rule above; the DSN itself is config).
+	// URLs carrying an embedded userinfo password → secret. Fields such as
+	// DATABASE_URL/DB_URL/DSN look like config, but the password inside is
+	// secret-grade material that must not be downgraded.
+	compile(`(?i).*`, `^[a-z][a-z0-9+.-]*://[^/@:]+:[^/@]+@`, ClassSecret),
+	// Credential-free DB connection DSN → config.
 	compile(`(?i)(dsn|database_url|db_url)`, `^[a-z]+://.+`, ClassConfig),
 	// URLs without embedded credentials → config.
 	compile(`(?i)(url|endpoint|host|registry|mirror)`, `^https?://`, ClassConfig),

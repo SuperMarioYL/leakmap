@@ -1,6 +1,7 @@
 package secret
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -37,7 +38,10 @@ func TestClassify(t *testing.T) {
 		{"ghp_abcdefghijklmnopqrstuvwxyz0123456789AB", "GITHUB_TOKEN", ClassSecret},
 		{"xoxb-1234567890-abcdef", "SLACK_TOKEN", ClassSecret},
 		{"-----BEGIN RSA PRIVATE KEY-----", "id_rsa", ClassSecret},
-		{"postgres://user:pass@host:5432/db", "DSN", ClassConfig},
+		{"postgres://app:hunter2pass@db.internal:5432/prod", "DATABASE_URL", ClassSecret},
+		{"postgres://app:hunter2pass@db.internal:5432/prod", "DB_PASSWORD", ClassSecret},
+		{"postgres://app:hunter2pass@db.internal:5432/prod", "DSN", ClassSecret},
+		{"postgres://db.internal:5432/prod", "DATABASE_URL", ClassConfig},
 		{"https://example.com", "ENDPOINT", ClassConfig},
 		{"5432", "PORT", ClassConfig},
 		{"true", "DEBUG", ClassConfig},
@@ -128,6 +132,147 @@ func TestParseEnvInlineComment(t *testing.T) {
 	// A '#' with no preceding whitespace stays part of the value.
 	if got := byField["HASHED"].Value; got != "p@ss#word-abcdefgh" {
 		t.Errorf("embedded '#' must stay in the value: %q", got)
+	}
+}
+
+// TestParseEnvEmptyValueComment: `KEY= # comment` is an empty value, not a
+// fingerprint of the comment text, while `KEY=#value` keeps the '#'-prefixed
+// value. The comment text must never become a secret fingerprint.
+func TestParseEnvEmptyValueComment(t *testing.T) {
+	dir := t.TempDir()
+	env := "DB_TOKEN= # rotate 2026-11\n" +
+		"REAL_TOKEN=real-secret-value-12345 # rotate 2026-11\n" +
+		"KEY=#value\n"
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(env), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prints, err := ScanWorktree("wt-a", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byField := map[string]Fingerprint{}
+	for _, p := range prints {
+		byField[p.Field] = p
+	}
+	if _, ok := byField["DB_TOKEN"]; ok {
+		t.Errorf("empty value followed by comment must not be fingerprinted: %+v", byField["DB_TOKEN"])
+	}
+	if len(prints) != 2 {
+		t.Fatalf("want 2 fingerprints (REAL_TOKEN, KEY), got %d (%+v)", len(prints), prints)
+	}
+	if got := byField["REAL_TOKEN"].Value; got != "real-secret-value-12345" {
+		t.Errorf("inline comment not stripped: %q", got)
+	}
+	if got := byField["KEY"].Value; got != "#value" {
+		t.Errorf("KEY=#value must keep its value: %q", got)
+	}
+}
+
+// TestScanWorktreeDSNPassword: a DATABASE_URL carrying an embedded password is
+// secret-grade; a credential-free DSN stays config.
+func TestScanWorktreeDSNPassword(t *testing.T) {
+	dir := t.TempDir()
+	env := "DATABASE_URL=postgres://app:hunter2pass@db.internal:5432/prod\n" +
+		"PLAIN_DSN=postgres://db.internal:5432/prod\n"
+	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte(env), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prints, err := ScanWorktree("wt-a", dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byField := map[string]Fingerprint{}
+	for _, p := range prints {
+		byField[p.Field] = p
+	}
+	if got := byField["DATABASE_URL"].Classification; got != ClassSecret {
+		t.Errorf("DATABASE_URL with password classified %q, want secret", got)
+	}
+	if got := byField["PLAIN_DSN"].Classification; got != ClassConfig {
+		t.Errorf("credential-free DSN classified %q, want config", got)
+	}
+}
+
+// TestScanWorktreeRootNamedIgnoredDir: the ignored-directory list applies to
+// descendants, not the worktree root itself — a root named build/dist/target/
+// venv must still be scanned, while an ignored descendant is still pruned.
+func TestScanWorktreeRootNamedIgnoredDir(t *testing.T) {
+	for _, name := range []string{"build", "dist", "target", "venv"} {
+		t.Run(name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), name)
+			if err := os.Mkdir(root, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			env := "DB_TOKEN=super-secret-token-1234567890\n"
+			if err := os.WriteFile(filepath.Join(root, ".env"), []byte(env), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ignored := filepath.Join(root, "node_modules")
+			if err := os.Mkdir(ignored, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(ignored, ".env"),
+				[]byte("DB_TOKEN=should-not-be-scanned-12345678\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			prints, err := ScanWorktree("wt-a", root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(prints) != 1 {
+				t.Fatalf("ignored-name root must yield 1 fingerprint, got %d (%+v)", len(prints), prints)
+			}
+			if prints[0].Field != "DB_TOKEN" {
+				t.Errorf("field %q want DB_TOKEN", prints[0].Field)
+			}
+		})
+	}
+}
+
+// TestScanWorktreeReportsReadErrors: an unreadable candidate file is surfaced
+// as a typed per-path error instead of a clean empty inventory, partial results
+// are preserved, and a missing walk root is likewise reported.
+func TestScanWorktreeReportsReadErrors(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "readable.key"),
+		[]byte("-----BEGIN RSA PRIVATE KEY-----\nabc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	blocked := filepath.Join(root, ".env")
+	if err := os.WriteFile(blocked, []byte("DB_TOKEN=super-secret-token-1234567890\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(blocked, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := os.Open(blocked); err == nil {
+		f.Close()
+		t.Skip("filesystem permissions are not enforced for this user")
+	}
+
+	prints, err := ScanWorktree("wt-a", root)
+	if err == nil {
+		t.Fatal("unreadable .env must surface an error, not a clean inventory")
+	}
+	if len(prints) != 1 {
+		t.Fatalf("readable entries must still be returned, got %d (%+v)", len(prints), prints)
+	}
+	var pathErrs ScanErrors
+	if !errors.As(err, &pathErrs) {
+		t.Fatalf("error type %T is not ScanErrors: %v", err, err)
+	}
+	if len(pathErrs) != 1 || pathErrs[0].Path != blocked {
+		t.Fatalf("want one error naming %s, got %+v", blocked, pathErrs)
+	}
+
+	missing := filepath.Join(root, "missing-root")
+	_, err = ScanWorktree("wt-a", missing)
+	if err == nil {
+		t.Fatal("missing walk root must surface an error")
+	}
+	pathErrs = nil
+	if !errors.As(err, &pathErrs) || len(pathErrs) != 1 || pathErrs[0].Path != missing {
+		t.Fatalf("missing root error must name %s: %v", missing, err)
 	}
 }
 
