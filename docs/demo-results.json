@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "source_revision": "1765a52eb0dc53d5bbc2ca89154a77011cef5bbc",
+  "source_revision": "3725f18a87bc9aca0f2d071c759c635ad134c783",
   "scope": "Offline production fingerprint and cross-worktree matcher using one fake token in a temporary directory; no real worktree or agent is monitored.",
   "steps": [
     {
