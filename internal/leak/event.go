@@ -13,6 +13,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"sync"
 	"time"
@@ -77,26 +78,66 @@ type JSONLWriter struct {
 	path string
 }
 
-// NewJSONLWriter opens (creating if needed) a JSONL file for appending.
+// NewJSONLWriter opens (creating if needed) a JSONL file for appending. If an
+// existing file does not end with a newline — an interrupted append left an
+// unterminated record — a newline is written first so new events are never
+// concatenated onto the fragment.
 func NewJSONLWriter(path string) (*JSONLWriter, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, fmt.Errorf("open jsonl %s: %w", path, err)
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("stat jsonl %s: %w", path, err)
+	}
+	if info.Size() > 0 {
+		var last [1]byte
+		if _, err := f.ReadAt(last[:], info.Size()-1); err != nil {
+			_ = f.Close()
+			return nil, fmt.Errorf("read jsonl tail %s: %w", path, err)
+		}
+		if last[0] != '\n' {
+			if _, err := f.Write([]byte{'\n'}); err != nil {
+				_ = f.Close()
+				return nil, fmt.Errorf("terminate trailing jsonl record %s: %w", path, err)
+			}
+		}
 	}
 	return &JSONLWriter{f: f, path: path}, nil
 }
 
-// Write encodes one event and appends it.
+// Write encodes one event and appends it. On a failed or short write the file
+// is truncated back to its pre-write size so no corrupt record fragment remains.
 func (w *JSONLWriter) Write(e Event) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.f == nil {
+		return fmt.Errorf("jsonl writer %s is closed", w.path)
+	}
 	b, err := json.Marshal(e)
 	if err != nil {
 		return err
 	}
 	b = append(b, '\n')
-	_, err = w.f.Write(b)
-	return err
+	offset := int64(0)
+	haveOffset := false
+	if info, serr := w.f.Stat(); serr == nil {
+		offset = info.Size()
+		haveOffset = true
+	}
+	n, err := w.f.Write(b)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		if haveOffset {
+			_ = w.f.Truncate(offset)
+		}
+		return err
+	}
+	return nil
 }
 
 // Close flushes and closes the underlying file.
@@ -125,18 +166,27 @@ func ReadEvents(path string) ([]Event, error) {
 	var events []Event
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	lineNo := 0
 	for sc.Scan() {
+		lineNo++
 		line := sc.Bytes()
 		if len(line) == 0 {
 			continue
 		}
 		var e Event
 		if err := json.Unmarshal(line, &e); err != nil {
-			return events, fmt.Errorf("decode line: %w", err)
+			fmt.Fprintf(os.Stderr,
+				"leakmap: warning: skipping malformed JSONL record on line %d: %v\n",
+				lineNo, err)
+			continue
 		}
 		events = append(events, e)
 	}
-	return events, sc.Err()
+	if err := sc.Err(); err != nil {
+		fmt.Fprintf(os.Stderr,
+			"leakmap: warning: stopped reading JSONL at line %d: %v\n", lineNo, err)
+	}
+	return events, nil
 }
 
 // Store is an in-memory collection of LeakEvents with thread-safe append/read.

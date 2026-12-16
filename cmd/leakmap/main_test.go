@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -61,5 +62,50 @@ func TestVersionLockstep(t *testing.T) {
 	}
 	if got, wantSite := site.Meta.ContentVersion, "v"+want; got != wantSite {
 		t.Fatalf("site meta.content_version %q != %q — bump the site content version", got, wantSite)
+	}
+}
+
+func TestMapAndReportRecoverTruncatedJSONL(t *testing.T) {
+	tmp := t.TempDir()
+	jsonl := filepath.Join(tmp, "leakmap.jsonl")
+	valid := `{"timestamp":"2026-08-06T01:00:00Z","source_worktree":"/r/wt-a","source_path":"/r/wt-a/.env","secret_field":"DB_TOKEN","target_worktree":"/r/wt-b","target_path":"/r/wt-b/src/db.go","match_kind":"exact","severity":"secret"}` + "\n"
+	truncated := `{"timestamp":"2026-08-06T01:01:00Z","source_worktree":"/r/wt-b","secret_`
+	if err := os.WriteFile(jsonl, []byte(valid+truncated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldRepo, oldJSONL := globalFlags.repo, globalFlags.jsonl
+	globalFlags.repo, globalFlags.jsonl = tmp, jsonl
+	t.Cleanup(func() { globalFlags.repo, globalFlags.jsonl = oldRepo, oldJSONL })
+
+	htmlOut := filepath.Join(tmp, "out.html")
+	mapCmd := newMapCmd()
+	if err := mapCmd.Flags().Set("html", htmlOut); err != nil {
+		t.Fatal(err)
+	}
+	if err := mapCmd.RunE(mapCmd, nil); err != nil {
+		t.Fatalf("map must render valid events despite a corrupt tail: %v", err)
+	}
+	htmlBytes, err := os.ReadFile(htmlOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(htmlBytes), "DB_TOKEN") {
+		t.Fatalf("HTML output missing the valid event: %s", htmlBytes)
+	}
+
+	mdOut := filepath.Join(tmp, "REPORT.md")
+	reportCmd := newReportCmd()
+	if err := reportCmd.Flags().Set("markdown", mdOut); err != nil {
+		t.Fatal(err)
+	}
+	if err := reportCmd.RunE(reportCmd, nil); err != nil {
+		t.Fatalf("report must render valid events despite a corrupt tail: %v", err)
+	}
+	mdBytes, err := os.ReadFile(mdOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(mdBytes), "DB_TOKEN") {
+		t.Fatalf("Markdown report missing the valid event: %s", mdBytes)
 	}
 }

@@ -4,6 +4,51 @@ All notable changes to LeakMap are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions match the
 repo-root VERSION file and the `v<version>` release tags.
 
+## [0.5.0] — 2026-12-17
+
+Correctness release: close the remaining watch/scan gaps found by post-ship
+review; no new scope.
+
+### Fixed
+
+- `.env` values now parse inline comments correctly (`KEY=value # note` and
+  quoted values followed by a comment fingerprint the value only), drop a
+  leading `export` keyword before splitting `KEY=VALUE`, and treat a leading
+  comment after whitespace (`KEY= # note`) as an empty value rather than the
+  comment text.
+- `secret.ScanWorktree` supports and collects blocked read errors (e.g. a
+  chmod 000 `.env` or unreadable root) and returns them to callers. `scan` and
+  `watch` print each failed path to stderr unconditionally and exit non-zero
+  instead of reporting a clean empty inventory.
+- Ignored directory names (`.git`, `node_modules`, `dist`, `build`, `target`,
+  `venv`, ...) apply only to descendants, so a worktree whose own root has one
+  of those names is scanned and watched; `scan` and `watch` share one ignore
+  predicate.
+- URL-form DSNs with an embedded userinfo password (such as a
+  `DATABASE_URL=postgres://user:pass@host/db` in `.env`) are classified as
+  `secret` instead of `config`, so reports count them as secret-grade leaks;
+  credential-free DSNs remain `config`.
+- The fuzzy matcher uses trigram containment instead of Jaccard, so a single
+  interior character substitution in a typical secret still produces a
+  `MatchFuzzy` event.
+- `watch` checks JSONL write and close errors, reports them on stderr, and
+  exits non-zero when the audit trail could not be persisted. A failed or
+  short write truncates the file back to its previous record boundary.
+- `ReadEvents` skips malformed JSONL records with a stderr warning naming the
+  line while preserving every valid event, and `leakmap map` / `report` render
+  those events instead of failing with no output. `JSONLWriter` terminates an
+  existing unterminated tail record before appending so events never
+  concatenate onto a fragment.
+- Newly created subdirectories are reconciled after watch attachment: existing
+  files in the new directory are walked through `handle`, closing the
+  mkdir-then-write race where a secret was written before fsnotify observed
+  the directory.
+
+### Changed
+
+- Version surfaces bumped to 0.5.0 in lockstep (VERSION file, CLI `--version`,
+  CHANGELOG, `web/site.json`).
+
 ## [0.4.0] — 2026-11-10
 
 Correctness release: make `.env` fingerprints hold the real secret, keep masked

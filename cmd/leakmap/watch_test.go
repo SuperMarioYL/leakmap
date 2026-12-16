@@ -76,3 +76,49 @@ func TestWatchCmdInterruptExitsCleanly(t *testing.T) {
 		t.Fatalf("JSONL audit trail not created: %v", err)
 	}
 }
+
+func TestWatchCmdFailsOnUnreadableSecret(t *testing.T) {
+	if testing.Short() {
+		t.Skip("end-to-end smoke")
+	}
+	tmp := t.TempDir()
+	repo := filepath.Join(tmp, "lm")
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.MkdirAll(repo, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("init", "-q")
+	gitRun("config", "user.email", "dev@leakmap.dev")
+	gitRun("config", "user.name", "dev")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("# demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", "-A")
+	gitRun("commit", "-qm", "init")
+
+	secretPath := filepath.Join(repo, ".env")
+	if err := os.WriteFile(secretPath, []byte("DB_TOKEN=super-secret-token-1234567890\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(secretPath, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(secretPath, 0o600) })
+
+	oldRepo, oldJSONL := globalFlags.repo, globalFlags.jsonl
+	globalFlags.repo, globalFlags.jsonl = repo, filepath.Join(tmp, "leakmap.jsonl")
+	t.Cleanup(func() { globalFlags.repo, globalFlags.jsonl = oldRepo, oldJSONL })
+
+	cmd := newWatchCmd()
+	if err := cmd.RunE(cmd, nil); err == nil {
+		t.Fatal("watch must exit non-zero when a candidate secret file cannot be read")
+	}
+}

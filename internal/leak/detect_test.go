@@ -114,6 +114,17 @@ func TestMatchFuzzyNearDuplicate(t *testing.T) {
 	}
 }
 
+func TestMatchNoFalsePositiveFragment(t *testing.T) {
+	// A short fragment of a longer secret is not a near-duplicate.
+	idx := idxFrom([]secret.Fingerprint{
+		fp("wt-a", "GH_TOKEN", "ghp_abcdefghijklmnopqrstuvwxyz0123456789AB"),
+	})
+	got := Match("prefix ghp_abcd\n", "wt-b", "/r/wt-b/x", 0, idx)
+	if len(got) != 0 {
+		t.Fatalf("short fragment fired a fuzzy event, got %d (%+v)", len(got), got)
+	}
+}
+
 func TestMatchNilIndex(t *testing.T) {
 	got := Match("anything", "wt-b", "/r/wt-b/x", 0, nil)
 	if len(got) != 0 {
@@ -275,5 +286,139 @@ func TestWatchPicksUpNewSubdirectory(t *testing.T) {
 		if time.Now().After(deadline) {
 			t.Fatal("no leak event for a write into a subdirectory created after Watch started")
 		}
+	}
+}
+
+func TestMatchFuzzyInteriorSubstitution(t *testing.T) {
+	// A single interior character substitution must still produce one fuzzy
+	// event; all-trigram Jaccard dropped to 37/43 = 0.86 for a 42-byte token.
+	value := "ghp_abcdefghijklmnopqrstuvwxyz0123456789AB"
+	idx := idxFrom([]secret.Fingerprint{
+		fp("wt-a", "GH_TOKEN", value),
+	})
+	// Control: unmutated token is exact.
+	got := Match("token := "+value+"\n", "wt-b", "/r/wt-b/y", 0, idx)
+	if len(got) != 1 || got[0].MatchKind != MatchExact {
+		t.Fatalf("unmutated token: want 1 exact event, got %d (%+v)", len(got), got)
+	}
+	// Every interior position (including 20) is detected as fuzzy.
+	for _, i := range []int{1, 5, 20, len(value) - 2} {
+		mutated := value[:i] + "X" + value[i+1:]
+		got := Match("token := "+mutated+"\n", "wt-b", "/r/wt-b/y", 0, idx)
+		if len(got) != 1 {
+			t.Fatalf("interior substitution at %d: want 1 event, got %d (%+v)", i, len(got), got)
+		}
+		if got[0].MatchKind != MatchFuzzy {
+			t.Errorf("interior substitution at %d: kind %q want fuzzy", i, got[0].MatchKind)
+		}
+	}
+	// Control: last-character substitution still returns one fuzzy event.
+	mutated := value[:len(value)-1] + "C"
+	got = Match("token := "+mutated+"\n", "wt-b", "/r/wt-b/y", 0, idx)
+	if len(got) != 1 || got[0].MatchKind != MatchFuzzy {
+		t.Fatalf("last-char substitution: want 1 fuzzy event, got %d (%+v)", len(got), got)
+	}
+}
+
+func TestWatchReconcilesImmediateMkdirThenWrite(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real fsnotify watcher")
+	}
+	root := t.TempDir()
+	idx := idxFrom([]secret.Fingerprint{
+		fp("wt-a", "DB_TOKEN", "super-secret-token-1234567890"),
+	})
+	events := make(chan Event, 32)
+	d := NewDetector(idx, map[string]int{"wt-a": 4242, root: 2718}, func(e Event) { events <- e })
+	d.minDelay = 0
+
+	done := make(chan struct{})
+	watchErr := make(chan error, 1)
+	go func() { watchErr <- d.Watch([]string{root}, done, nil) }()
+	t.Cleanup(func() {
+		close(done)
+		if err := <-watchErr; err != nil {
+			t.Errorf("watch returned error: %v", err)
+		}
+	})
+	time.Sleep(150 * time.Millisecond) // let the startup watch settle
+
+	for trial := 0; trial < 3; trial++ {
+		sub := filepath.Join(root, "fresh-"+string(rune('a'+trial)))
+		if err := os.MkdirAll(sub, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		// Write immediately after mkdir, racing watch attachment.
+		target := filepath.Join(sub, "config.env")
+		if err := os.WriteFile(target, []byte("DB_TOKEN=super-secret-token-1234567890\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case e := <-events:
+			if e.MatchKind != MatchExact || e.SourceWorktree != "wt-a" || e.TargetWorktree != root {
+				t.Fatalf("trial %d: wrong event: %+v", trial, e)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("trial %d: no leak event for immediate mkdir-then-write", trial)
+		}
+	}
+
+	// Nested mkdir -p followed immediately by a write.
+	deep := filepath.Join(root, "pkg", "internal")
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(deep, "creds.env"),
+		[]byte("DB_TOKEN=super-secret-token-1234567890\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case e := <-events:
+		if e.MatchKind != MatchExact || e.SourceWorktree != "wt-a" {
+			t.Fatalf("nested write: wrong event: %+v", e)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no leak event for nested mkdir -p followed by an immediate write")
+	}
+}
+
+func TestWatchCoversIgnoredNameRoot(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real fsnotify watcher")
+	}
+	parent := t.TempDir()
+	root := filepath.Join(parent, "build")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	idx := idxFrom([]secret.Fingerprint{
+		fp("wt-a", "DB_TOKEN", "super-secret-token-1234567890"),
+	})
+	events := make(chan Event, 16)
+	d := NewDetector(idx, map[string]int{"wt-a": 4242, root: 2718}, func(e Event) { events <- e })
+	d.minDelay = 0
+
+	done := make(chan struct{})
+	watchErr := make(chan error, 1)
+	go func() { watchErr <- d.Watch([]string{root}, done, nil) }()
+	t.Cleanup(func() {
+		close(done)
+		if err := <-watchErr; err != nil {
+			t.Errorf("watch returned error: %v", err)
+		}
+	})
+	time.Sleep(150 * time.Millisecond)
+
+	target := filepath.Join(root, "leak.env")
+	if err := os.WriteFile(target, []byte("DB_TOKEN=super-secret-token-1234567890\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case e := <-events:
+		if e.MatchKind != MatchExact || e.TargetWorktree != root {
+			t.Fatalf("wrong event: %+v", e)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("watch skipped a worktree root named build")
 	}
 }

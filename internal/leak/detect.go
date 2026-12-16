@@ -109,9 +109,12 @@ func Match(content string, targetWt, targetPath string, targetPID int, idx *secr
 }
 
 // fuzzyContains reports whether content contains a near-duplicate of value
-// (>= 0.9 normalized similarity against any equal-length run). This catches
-// a value that was lightly mutated (e.g. trailing newline removed, one char
-// changed) without matching benign short tokens.
+// (>= 0.9 trigram containment against any equal-length run). Containment is
+// tolerant of a single interior substitution — which destroys up to three
+// trigrams, leaving 37/40 = 0.925 for a 42-byte token, whereas all-trigram
+// Jaccard drops to 37/43 = 0.86 and missed the common interior mutation. This
+// catches a value that was lightly mutated (e.g. trailing newline removed, one
+// char changed) without matching benign short tokens.
 func fuzzyContains(content, value string) bool {
 	vlen := len(value)
 	if vlen < minMatchLen {
@@ -122,8 +125,9 @@ func fuzzyContains(content, value string) bool {
 		// Match still covers the full (read-capped) content.
 		return false
 	}
-	// Slide a window of len(value) across content; cheap Jaccard on byte
-	// trigrams. Keep it O(n) per value: cap the scan.
+	// Slide a window of len(value) across content; cheap trigram containment
+	// (inter / min cardinality) so one interior substitution still scores >= 0.9.
+	// Keep it O(n) per value: cap the scan.
 	maxScan := len(content) - vlen
 	if maxScan < 0 {
 		// content shorter than value: compare whole content to value.
@@ -152,6 +156,35 @@ func similarityTrigram(a, b string, bTri map[string]struct{}) float64 {
 	if len(aTri) == 0 && len(bTri) == 0 {
 		return 1
 	}
+	denom := len(aTri)
+	if len(bTri) < denom {
+		denom = len(bTri)
+	}
+	if denom == 0 {
+		return 0
+	}
+	inter := 0
+	for t := range aTri {
+		if _, ok := bTri[t]; ok {
+			inter++
+		}
+	}
+	return float64(inter) / float64(denom)
+}
+
+// similarity is a small normalized similarity (0..1) used when content is
+// shorter than the fingerprinted value. It uses Jaccard on trigrams (not the
+// containment used for equal-length windows) so a short fragment of a long
+// secret does not score 1.0 and trigger a false fuzzy match.
+func similarity(a, b string) float64 {
+	if a == b {
+		return 1
+	}
+	aTri := trigrams(a)
+	bTri := trigrams(b)
+	if len(aTri) == 0 && len(bTri) == 0 {
+		return 1
+	}
 	inter := 0
 	for t := range aTri {
 		if _, ok := bTri[t]; ok {
@@ -163,16 +196,6 @@ func similarityTrigram(a, b string, bTri map[string]struct{}) float64 {
 		return 0
 	}
 	return float64(inter) / float64(union)
-}
-
-// similarity is a small normalized similarity (0..1) used when content is
-// shorter than the fingerprinted value.
-func similarity(a, b string) float64 {
-	if a == b {
-		return 1
-	}
-	// Sorensen-dice on trigrams handles short strings well.
-	return similarityTrigram(a, b, trigrams(b))
 }
 
 // severityOfClass maps a secret classification onto a LeakEvent severity. An
@@ -231,9 +254,19 @@ func (d *Detector) Watch(roots []string, done <-chan struct{}, onErr func(error)
 			// which is what a leak watcher owes the 写入即匹配 promise.
 			if ev.Has(fsnotify.Create) {
 				if info, serr := os.Stat(ev.Name); serr == nil && info.IsDir() {
-					if err := addWatchRecursive(w, ev.Name); err != nil && onErr != nil {
-						onErr(err)
+					if !secret.IsIgnoredDir(info.Name()) {
+						if err := addWatchRecursive(w, ev.Name); err != nil {
+							if onErr != nil {
+								onErr(err)
+							}
+						} else {
+							// The watch is attached just after mkdir; a file written in
+							// the gap produced no fsnotify event, so reconcile the
+							// directory's existing files through handle once.
+							d.reconcileDir(ev.Name, onErr)
+						}
 					}
+					continue
 				}
 			}
 			d.handle(ev.Name, onErr)
@@ -246,6 +279,31 @@ func (d *Detector) Watch(roots []string, done <-chan struct{}, onErr func(error)
 			}
 		}
 	}
+}
+
+// reconcileDir walks a newly watched directory and feeds its existing regular
+// files through handle, closing the mkdir-then-write race where a file landed
+// before fsnotify could observe the new directory. Ignored descendants are
+// pruned with the same predicate as startup.
+func (d *Detector) reconcileDir(root string, onErr func(error)) {
+	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			if onErr != nil {
+				onErr(err)
+			}
+			return nil
+		}
+		if info.IsDir() {
+			if path != root && secret.IsIgnoredDir(info.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if info.Mode().IsRegular() {
+			d.handle(path, onErr)
+		}
+		return nil
+	})
 }
 
 // handle reads the written file and runs Match against its content.
@@ -305,6 +363,8 @@ func (d *Detector) worktreeForPath(path string) (string, bool) {
 }
 
 // addWatchRecursive adds root and all its non-ignored subdirectories to w.
+// Ignored names apply only to descendants: a worktree whose own root is named
+// build/dist/target/venv must still be watched.
 func addWatchRecursive(w *fsnotify.Watcher, root string) error {
 	return filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -313,8 +373,7 @@ func addWatchRecursive(w *fsnotify.Watcher, root string) error {
 		if !info.IsDir() {
 			return nil
 		}
-		switch info.Name() {
-		case ".git", "node_modules", ".next", "dist", "build", "target", ".venv", "venv":
+		if path != root && secret.IsIgnoredDir(info.Name()) {
 			return filepath.SkipDir
 		}
 		return w.Add(path)

@@ -1,7 +1,10 @@
 package leak
 
 import (
+	"io"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -110,5 +113,104 @@ func TestStoreAppendRead(t *testing.T) {
 	got := s.Events()
 	if len(got) != 2 || got[0].SecretField != "X" || got[1].SecretField != "Y" {
 		t.Fatalf("unexpected snapshot %+v", got)
+	}
+}
+
+func captureStderr(t *testing.T, fn func()) string {
+	t.Helper()
+	old := os.Stderr
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stderr = w
+	defer func() { os.Stderr = old }()
+	fn()
+	_ = w.Close()
+	data, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = r.Close()
+	return string(data)
+}
+
+func TestReadEventsSkipsMalformedAndWarns(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "leakmap.jsonl")
+	valid1 := `{"source_worktree":"wt-a","secret_field":"DB_TOKEN","match_kind":"exact"}`
+	valid2 := `{"source_worktree":"wt-c","secret_field":"API_KEY","match_kind":"fuzzy"}`
+	content := valid1 + "\n" + `{"source_worktree":"wt-b","secret_` + "\n" + valid2 + "\n"
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var got []Event
+	var err error
+	stderr := captureStderr(t, func() {
+		got, err = ReadEvents(path)
+	})
+	if err != nil {
+		t.Fatalf("ReadEvents must preserve valid events, got error: %v", err)
+	}
+	if len(got) != 2 || got[0].SecretField != "DB_TOKEN" || got[1].SecretField != "API_KEY" {
+		t.Fatalf("want 2 valid events, got %d (%+v)", len(got), got)
+	}
+	if !strings.Contains(stderr, "line 2") {
+		t.Fatalf("warning must name the skipped line, got %q", stderr)
+	}
+}
+
+func TestJSONLWriterTerminatesIncompleteTail(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "leakmap.jsonl")
+	first := `{"source_worktree":"wt-a","secret_field":"DB_TOKEN"}` + "\n" +
+		`{"source_worktree":"wt-b","secret_`
+	if err := os.WriteFile(path, []byte(first), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w, err := NewJSONLWriter(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = w.Write(Event{SourceWorktree: "wt-c", SecretField: "API_KEY", MatchKind: MatchFuzzy})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `secret_{"source_worktree":"wt-c"`) {
+		t.Fatalf("new event was concatenated onto the incomplete tail: %q", raw)
+	}
+	var got []Event
+	stderr := captureStderr(t, func() {
+		got, err = ReadEvents(path)
+	})
+	if err != nil {
+		t.Fatalf("ReadEvents error: %v", err)
+	}
+	if len(got) != 2 || got[0].SecretField != "DB_TOKEN" || got[1].SecretField != "API_KEY" {
+		t.Fatalf("want 2 valid events, got %d (%+v)", len(got), got)
+	}
+	if !strings.Contains(stderr, "line 2") {
+		t.Fatalf("warning must name the malformed tail line, got %q", stderr)
+	}
+}
+
+func TestJSONLWriterWriteAfterCloseReturnsError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "leakmap.jsonl")
+	w, err := NewJSONLWriter(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Write(Event{SourceWorktree: "wt-a"}); err == nil {
+		t.Fatal("Write after Close must return an error")
 	}
 }

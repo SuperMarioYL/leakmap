@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -30,7 +31,7 @@ names, paths, and hashes.
 
 Ctrl-C stops the watch. With --tui the leak-map TUI renders inline from this
 session's events; otherwise see "leakmap map" to render the accumulated leaks.`,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: func(cmd *cobra.Command, args []string) (retErr error) {
 			repo := globalFlags.repo
 			abs, err := filepath.Abs(repo)
 			if err != nil {
@@ -51,13 +52,29 @@ session's events; otherwise see "leakmap map" to render the accumulated leaks.`,
 			}
 
 			// Fingerprint every worktree (in-memory; raw values kept volatile).
+			// Unreadable candidate files are surfaced unconditionally and fail
+			// the command rather than silently starting with an empty inventory.
 			var allPrints []secret.Fingerprint
+			var scanErr error
 			for _, m := range mappings {
 				prints, ferr := secret.ScanWorktree(m.Worktree.Path, m.Worktree.Path)
-				if ferr != nil && globalFlags.verbose {
-					fmt.Fprintln(os.Stderr, "warn:", m.Worktree.Path, ferr)
+				if ferr != nil {
+					if scanErr == nil {
+						scanErr = ferr
+					}
+					var pathErrs secret.ScanErrors
+					if errors.As(ferr, &pathErrs) {
+						for _, pe := range pathErrs {
+							fmt.Fprintf(os.Stderr, "scan error: %s: %v\n", pe.Path, pe.Err)
+						}
+					} else {
+						fmt.Fprintf(os.Stderr, "scan error: %s: %v\n", m.Worktree.Path, ferr)
+					}
 				}
 				allPrints = append(allPrints, prints...)
+			}
+			if scanErr != nil {
+				return scanErr
 			}
 			idx := secret.NewIndex(allPrints)
 
@@ -75,12 +92,31 @@ session's events; otherwise see "leakmap map" to render the accumulated leaks.`,
 			if err != nil {
 				return err
 			}
-			defer writer.Close()
+			var persistErr error
+			recordPersistErr := func(werr error) {
+				if werr == nil {
+					return
+				}
+				fmt.Fprintln(os.Stderr, "leakmap: JSONL write error:", werr)
+				if persistErr == nil {
+					persistErr = werr
+				}
+			}
+			defer func() {
+				if cerr := writer.Close(); cerr != nil {
+					recordPersistErr(cerr)
+					if retErr == nil {
+						retErr = cerr
+					}
+				}
+			}()
 
 			store := leak.NewStore()
 			emit := func(e leak.Event) {
 				store.Append(e)
-				_ = writer.Write(e)
+				if werr := writer.Write(e); werr != nil {
+					recordPersistErr(werr)
+				}
 				fmt.Fprintln(os.Stderr, "  leak:", e.Summary())
 			}
 
@@ -102,6 +138,9 @@ session's events; otherwise see "leakmap map" to render the accumulated leaks.`,
 			fmt.Fprintln(os.Stderr, "leakmap: watching — Ctrl-C to stop")
 			if err := det.Watch(roots, ctx.Done(), onErr); err != nil {
 				return err
+			}
+			if persistErr != nil {
+				return persistErr
 			}
 			if !showTUI {
 				return nil
